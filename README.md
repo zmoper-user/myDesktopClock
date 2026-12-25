@@ -4,7 +4,9 @@ Windows 桌面时钟小工具，**零依赖**——基于 Windows 自带的 Powe
 
 > 发布形态：`myDesktopClock.exe`（内置启动器，双击即用）或直接运行 `Clock.ps1`。
 
-![screenshot](docs/screenshot.png) <!-- TODO: 补充截图 -->
+![桌面时钟效果（图片皮肤 + 日期皮肤）](docs/screenshot.png)
+
+![设置界面](docs/settings.png)
 
 ## 特性
 
