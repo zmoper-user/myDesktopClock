@@ -1677,20 +1677,44 @@ function global:Show-Settings {
     $btnAdmin = New-Object System.Windows.Controls.Button
     $btnAdmin.Content = '以管理员模式重新启动'
     $btnAdmin.Padding = '8,2'; $btnAdmin.VerticalAlignment = 'Center'
+    $spAdminText = New-Object System.Windows.Controls.StackPanel
+    $spAdminText.Orientation = 'Vertical'; $spAdminText.VerticalAlignment = 'Center'
+    $spAdminText.Margin = '10,0,0,0'
     $lbAdmin = New-Object System.Windows.Controls.TextBlock
-    $lbAdmin.VerticalAlignment = 'Center'; $lbAdmin.Margin = '10,0,0,0'
-    $lbAdmin.FontSize = 11; $lbAdmin.Foreground = [System.Windows.Media.Brushes]::Gray
-    if (Test-IsAdmin) {
-        $btnAdmin.IsEnabled = $false
-        $lbAdmin.Text = '已是管理员模式，可直接写入系统时钟'
-    } elseif (-not (Test-CanElevate)) {
-        $btnAdmin.IsEnabled = $false
-        $lbAdmin.Text = '当前用户无管理员权限'
-        $btnAdmin.ToolTip = '当前 Windows 用户不属于管理员组，无法以管理员模式启动；请换用管理员账户运行'
+    $lbAdmin.FontSize = 12; $lbAdmin.FontWeight = 'SemiBold'
+    $lbAdminNote = New-Object System.Windows.Controls.TextBlock
+    $lbAdminNote.FontSize = 11; $lbAdminNote.Margin = '0,2,0,0'
+    $lbAdminNote.Foreground = [System.Windows.Media.Brushes]::Gray
+    $lbAdminNote.TextWrapping = 'Wrap'
+    [void]$spAdminText.Children.Add($lbAdmin)
+    [void]$spAdminText.Children.Add($lbAdminNote)
+    # 按当前进程实际权限刷新: 管理员模式 -> 按钮禁用并显示当前状态; 普通可提权 -> 按钮可用; 普通用户 -> 禁用
+    function global:Update-AdminUi {
         [System.Windows.Controls.ToolTipService]::SetShowOnDisabled($btnAdmin, $true)
-    } else {
-        $lbAdmin.Text = '普通权限；点击重启并确认 UAC'
+        if (Test-IsAdmin) {
+            $btnAdmin.IsEnabled = $false
+            $btnAdmin.Content = '已在管理员模式运行'
+            $btnAdmin.ToolTip = '当前时钟已以管理员权限运行，无需再次提权'
+            $lbAdmin.Text = '当前：管理员模式运行'
+            $lbAdmin.Foreground = [System.Windows.Media.Brushes]::SeaGreen
+            $lbAdminNote.Text = '可直接写入系统时钟'
+        } elseif (Test-CanElevate) {
+            $btnAdmin.IsEnabled = $true
+            $btnAdmin.Content = '以管理员模式重新启动'
+            $btnAdmin.ToolTip = '请求 UAC 提权后重新启动时钟，重启后可直接写入系统时钟'
+            $lbAdmin.Text = '当前：普通权限运行'
+            $lbAdmin.Foreground = [System.Windows.Media.Brushes]::DarkOrange
+            $lbAdminNote.Text = '点击左侧按钮重启并确认 UAC'
+        } else {
+            $btnAdmin.IsEnabled = $false
+            $btnAdmin.Content = '以管理员模式重新启动'
+            $btnAdmin.ToolTip = '当前 Windows 用户不属于管理员组，无法以管理员模式启动；请换用管理员账户运行'
+            $lbAdmin.Text = '当前：普通用户运行'
+            $lbAdmin.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $lbAdminNote.Text = '当前账户无管理员权限，无法提权'
+        }
     }
+    Update-AdminUi
     $btnAdmin.Add_Click({
         if ((Test-IsAdmin) -or (-not (Test-CanElevate))) { return }
         Save-Cfg
@@ -1753,7 +1777,7 @@ function global:Show-Settings {
         }
     }.GetNewClosure())
     [void]$spAdmin.Children.Add($btnAdmin)
-    [void]$spAdmin.Children.Add($lbAdmin)
+    [void]$spAdmin.Children.Add($spAdminText)
     [System.Windows.Controls.Grid]::SetRow($spAdmin, 7); [System.Windows.Controls.Grid]::SetColumn($spAdmin, 1)
     [void]$gOther.Children.Add($spAdmin)
     $gbOther.Content = $gOther
@@ -1880,7 +1904,11 @@ function global:Show-Settings {
     [void]$spSync.Children.Add($lbSyncLog)
 
     $hintNtp = New-Object System.Windows.Controls.TextBlock
-    $hintNtp.Text = '校准写入系统时钟需要管理员权限；非管理员时仅查询并记录偏差，可在「其他」页点击「以管理员模式重新启动」获取权限。程序启动后按上次同步记录与间隔自动继续。'
+    if (Test-IsAdmin) {
+        $hintNtp.Text = '当前为管理员模式运行：校准结果会直接写入系统时钟。程序启动后按上次同步记录与间隔自动继续。'
+    } else {
+        $hintNtp.Text = '当前为普通权限运行：校准仅查询并记录偏差，写入系统时钟需管理员权限（可在「其他」页点击「以管理员模式重新启动」）。程序启动后按上次同步记录与间隔自动继续。'
+    }
     $hintNtp.FontSize = 11; $hintNtp.Foreground = [System.Windows.Media.Brushes]::Gray
     $hintNtp.TextWrapping = 'Wrap'; $hintNtp.Margin = '0,8,0,0'
     [void]$spSync.Children.Add($hintNtp)
