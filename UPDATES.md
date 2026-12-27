@@ -196,3 +196,21 @@
 - 权限态展示：已是管理员 → 按钮置灰，提示「已是管理员模式，可直接写入系统时钟」；普通权限可提权 → 可用，提示「普通权限；点击重启并确认 UAC」；当前 Windows 用户不属于管理员组 → 自动灰度化不可点击，提示「当前用户无管理员权限」（悬停 tooltip 说明）
 - 可提权判定：`Test-CanElevate` 调用 Win32 桥接新增的 `CanElevate()`（`OpenProcessToken` + `GetTokenInformation(TokenElevationType)`：Full/Limited 可提权，Default 不可），不依赖 `whoami` 子进程
 - 时间校准页提示、同步失败文案补充引导；README（特性、设置页签、已知限制）、`CHANGELOG.md` Unreleased 同步
+
+### 未发布（Unreleased）· 提权重启修复与管理员自启
+
+- **修复「勾选开机自启后无法继承管理员权限」问题（新增管理员自启）**
+  - 背景：`HKCU\Run` 自启由资源管理器以普通令牌拉起，Windows UAC 不允许静默继承管理员权限
+  - 方案：管理员模式下勾选「开机自启」并由任务计划程序注册 `myDesktopClock` 任务：登录当前用户时触发、`RunLevel=Highest`（最高权限）、交互式登录令牌、执行 `myDesktopClock.exe`、`ExecutionTimeLimit=PT0S`（不限制运行时间）、不因电池停止、`MultipleInstances=IgnoreNew`；保存即注册/更新，取消即删除；同时清理 `HKCU\Run` 避免双实例
+  - 普通权限下：自启仍写 `HKCU\Run`（非管理员）；若检测到已存在管理员自启任务，则复选框置灰只读并提示「修改需先以管理员模式重新启动」；自启状态 = Run 或任务任一存在
+- **修复「点击以管理员模式重新启动误报取消 UAC」**
+  - 根因排查：原提示把任何 `Start-Process -Verb RunAs` 失败一律当作「用户取消 UAC」；实测在自动化沙箱环境中提权被系统拒绝（`InvalidOperationException`，消息「拒绝访问」），并非用户取消
+  - 修复：按异常消息区分「取消 UAC」（含「取消/cancel」，如 Win32 1223）与「系统拒绝」，后者给出错误详情和「手动右键 myDesktopClock.exe → 以管理员身份运行」指引；`Start-Process` 失败时回退 `Shell.Application.ShellExecute(..., 'runas')` 通道
+- **修复提权重启误判失败/双实例**
+  - 根因：旧逻辑轮询 WMI `Win32_Process.CommandLine` 查找新实例，普通权限读不到高权限进程命令行，导致已在运行的提权实例被误判为「未启动」，同时旧实例未退出造成双实例；且高权限实例存在时另一普通实例的 WMI 单实例检查同样失效
+  - 修复：单实例改用全局命名互斥体 `Global\myDesktopClock_Clock`（跨权限可靠，打开被拒即视为已有高权限实例）；新增 `-SkipSingleInstance` 与 `-ReadyFile` 重启握手——新实例初始化完成后写信号文件，旧实例收到后释放互斥体并关闭，新实例接管互斥体继续运行（旧实例超时才提示失败并保留）；新实例每次失败尝试的 Mutex 句柄立即释放，避免阻碍旧内核对象销毁
+  - 实测（非沙箱普通实例）：点击管理员按钮 → 无 UAC 弹窗直接提权成功 → 旧实例退出、新管理员实例运行、无错误日志
+- **修复移动目录后开机自启仍指向旧路径**：启动自愈 `Repair-AutoStart`，Run 键值与管理员任务动作路径自动跟随当前程序位置；管理员任务存在时清掉残留 Run 项
+- 内联 Win32 桥接兜底源码与 `win32_bridge.cs` 对齐（补齐 `CanElevate`）
+- 设置 → 其他页：开机自启改为复选框 + 下方动态说明两行（管理员自启 / 普通自启 / 待提权三态）
+- README（自启特性、常见问题、已知限制）、`CHANGELOG.md` Unreleased 同步更新

@@ -5,6 +5,7 @@
 #       设置界面, 时间与日期独立配置, 配置持久化
 # 图片皮肤目录结构: skin/<皮肤名>/0.png 1.png ... 9.png s.png(冒号)
 #                   可选 skin/<皮肤名>/info.txt: height=60 spacing=4 bg=#1E1E2E|transparent name=显示名
+param([switch]$SkipSingleInstance, [string]$ReadyFile = '')   # 重启/提权重启时由旧实例传入
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName System.Windows.Forms
 
@@ -41,6 +42,24 @@ namespace Win32 {
         public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
         [DllImport("kernel32.dll")]
         public static extern bool SetSystemTime(ref SYSTEMTIME st);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass, out int tokenInformation, int tokenInformationLength, out int returnLength);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+        // 当前进程是否可提权: TokenElevationTypeFull(2)=已提权; Limited(3)=管理员组受限令牌, 可经 UAC 提权; Default(1)=普通用户
+        public static bool CanElevate() {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out token)) return false;
+            try {
+                int type, ret;
+                if (!GetTokenInformation(token, 18, out type, 4, out ret)) return false;
+                return type == 2 || type == 3;
+            } finally { CloseHandle(token); }
+        }
     }
 }
 '@
@@ -73,6 +92,28 @@ $global:iconPngPath = Join-Path $PSScriptRoot 'clock_icon.png'
 $global:iconIcoPath = Join-Path $PSScriptRoot 'clock_icon.ico'
 $global:syncLogPath = Join-Path $PSScriptRoot 'sync_log.txt'
 $global:settingsOpen = $false
+
+# 单实例检查(命名互斥体, 跨权限可靠: 高权限实例的命令行普通权限读不到, 不能用 WMI 查命令行)
+# 重启/提权重启的新实例带 -SkipSingleInstance: 此时旧实例可能尚未释放互斥体,
+# 新实例会先完成初始化并写 ReadyFile 通知旧实例退出, 再循环等待接管互斥体(见脚本末尾)
+$global:singleInstanceMutex = $null
+$global:waitMutexAfterInit = $false
+$mutexName = 'Global\myDesktopClock_Clock'
+$createdNew = $false
+try {
+    $m0 = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+    if ($createdNew) { $global:singleInstanceMutex = $m0 }
+    else { try { $m0.Dispose() } catch { } }   # 未取得所有权须立即释放句柄, 否则会引用旧内核对象妨碍其销毁
+} catch [System.UnauthorizedAccessException] {
+    # 互斥体已存在但当前权限打不开(例如已有管理员实例在运行)
+    $createdNew = $false
+} catch {
+    $createdNew = $true   # 互斥体不可用时不拦截启动
+}
+if (-not $createdNew) {
+    if (-not $SkipSingleInstance) { exit }
+    $global:waitMutexAfterInit = $true
+}
 $global:defaultCfg = @{
     mode          = 'time'
     skin          = '午夜蓝'
@@ -117,11 +158,21 @@ if (Test-Path $global:jsonPath) {
     } catch { }
 }
 
-# 开机自启状态以注册表为准(程序外部也可能改动)
+# 管理员自启任务名: 任务计划程序, 登录时触发, 以最高权限运行(无需 UAC 弹窗)
+$global:adminTaskName = 'myDesktopClock'
+function global:Test-AdminAutoTask {
+    try {
+        $t = Get-ScheduledTask -TaskName $global:adminTaskName -ErrorAction SilentlyContinue
+        return [bool]$t
+    } catch { return $false }
+}
+
+# 开机自启状态: HKCU Run(普通权限) 或 任务计划(管理员权限) 任一存在即视为开启
+$regAuto = $null
 try {
     $regAuto = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'DesktopClock' -ErrorAction SilentlyContinue
-    $global:cfg.autoStart = [bool]$regAuto
 } catch { }
+$global:cfg.autoStart = ([bool]$regAuto) -or (Test-AdminAutoTask)
 
 # ================= 工具函数 =================
 function global:Get-Brush([string]$hex) {
@@ -296,8 +347,37 @@ function global:Get-SyncLogTail([int]$n = 8) {
     return $tail
 }
 
-# ================= 开机自启 (HKCU Run 键, 无需管理员) =================
-function global:Set-AutoStart([bool]$on) {
+# ================= 开机自启 =================
+# 普通权限: HKCU\Run 键, 登录时由资源管理器以普通权限启动(UAC 限制, 无法自动继承管理员权限)
+# 管理员模式: 任务计划程序 myDesktopClock, 登录时触发, 最高权限运行, 无需 UAC 弹窗
+function global:Set-AdminAutoTask([bool]$on) {
+    try {
+        if ($on) {
+            $exe = Join-Path $PSScriptRoot 'myDesktopClock.exe'
+            $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            if (Test-Path $exe) {
+                $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $PSScriptRoot
+            } else {
+                $action = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $PSScriptRoot `
+                    -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $PSCommandPath)
+            }
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) -Hidden -MultipleInstances IgnoreNew
+            Register-ScheduledTask -TaskName $global:adminTaskName -Action $action -Trigger $trigger `
+                -Principal $principal -Settings $settings -Force | Out-Null
+        } else {
+            Unregister-ScheduledTask -TaskName $global:adminTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        return $true
+    } catch {
+        Write-ClockError ('AdminTask: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function global:Set-RunAutoStart([bool]$on) {
     try {
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         $name = 'DesktopClock'
@@ -313,6 +393,58 @@ function global:Set-AutoStart([bool]$on) {
         }
         return $true
     } catch { return $false }
+}
+
+function global:Set-AutoStart([bool]$on) {
+    if (Test-IsAdmin) {
+        # 管理员模式: 优先注册最高权限计划任务, 并清掉 HKCU Run 避免登录时双实例
+        if (Set-AdminAutoTask $on) {
+            Set-RunAutoStart $false | Out-Null
+            return $true
+        }
+        return (Set-RunAutoStart $on)
+    }
+    # 普通权限: 管理员任务存在时自启归任务管理(不写也不删 Run, 避免破坏管理员自启)
+    if (Test-AdminAutoTask) { return $true }
+    return (Set-RunAutoStart $on)
+}
+
+# 启动自愈: 自启注册项路径跟随当前程序位置(移动目录后仍能开机自启), 并清理重复/残留项
+function global:Repair-AutoStart {
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'DesktopClock' -ErrorAction SilentlyContinue
+        $task = Test-AdminAutoTask
+        if (-not $global:cfg.autoStart) {
+            if ($reg) { Set-RunAutoStart $false | Out-Null }
+            if ((Test-IsAdmin) -and $task) { Set-AdminAutoTask $false | Out-Null }
+            return
+        }
+        if (Test-IsAdmin) {
+            $needRebuild = (-not $task)
+            if (-not $needRebuild) {
+                try {
+                    $t = Get-ScheduledTask -TaskName $global:adminTaskName -ErrorAction SilentlyContinue
+                    $exe = Join-Path $PSScriptRoot 'myDesktopClock.exe'
+                    $act = @($t.Actions)[0]
+                    if (Test-Path $exe) {
+                        if ($act.Execute -ne $exe -or [string]$act.WorkingDirectory -ne $PSScriptRoot) { $needRebuild = $true }
+                    } else {
+                        if ([string]$act.Arguments -notlike ('*' + $PSCommandPath + '*')) { $needRebuild = $true }
+                    }
+                } catch { $needRebuild = $true }
+            }
+            if ($needRebuild) { Set-AdminAutoTask $true | Out-Null }
+            if ($reg) { Set-RunAutoStart $false | Out-Null }
+        } else {
+            if ($task) {
+                # 已有管理员任务: 清掉残留 Run(普通权限无法删除任务, 保留任务)
+                if ($reg) { Set-RunAutoStart $false | Out-Null }
+            } else {
+                $val = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '"'
+                if ((-not $reg) -or ([string]$reg.DesktopClock -ne $val)) { Set-RunAutoStart $true | Out-Null }
+            }
+        }
+    } catch { }
 }
 
 # ================= 图片皮肤扫描 =================
@@ -1448,12 +1580,44 @@ function global:Show-Settings {
     $gOther = New-Grid2 8
 
     New-Row $gOther 0 '开机自启'
+    $spAuto = New-Object System.Windows.Controls.StackPanel
+    $spAuto.Orientation = 'Vertical'
     $sAutoStart = New-Object System.Windows.Controls.CheckBox
     $sAutoStart.Content = '随 Windows 启动自动运行'
     $sAutoStart.IsChecked = [bool]$global:cfg.autoStart
     $sAutoStart.VerticalAlignment = 'Center'
-    [System.Windows.Controls.Grid]::SetRow($sAutoStart, 0); [System.Windows.Controls.Grid]::SetColumn($sAutoStart, 1)
-    [void]$gOther.Children.Add($sAutoStart)
+    [void]$spAuto.Children.Add($sAutoStart)
+    $lbAutoNote = New-Object System.Windows.Controls.TextBlock
+    $lbAutoNote.Margin = '0,3,0,0'; $lbAutoNote.TextWrapping = 'Wrap'
+    $lbAutoNote.FontSize = 11; $lbAutoNote.Foreground = [System.Windows.Media.Brushes]::Gray
+    [void]$spAuto.Children.Add($lbAutoNote)
+    [System.Windows.Controls.Grid]::SetRow($spAuto, 0); [System.Windows.Controls.Grid]::SetColumn($spAuto, 1)
+    [void]$gOther.Children.Add($spAuto)
+
+    # 自启模式说明: 管理员模式下由任务计划以最高权限自启(免 UAC); 普通权限只能普通自启
+    function global:Update-AutoStartUi {
+        $hasTask = Test-AdminAutoTask
+        if (Test-IsAdmin) {
+            $sAutoStart.IsEnabled = $true
+            if ($hasTask) {
+                $lbAutoNote.Text = '已启用管理员自启（任务计划，登录时触发，无 UAC 弹窗）'
+            } else {
+                $lbAutoNote.Text = '保存后由任务计划以管理员权限自启（登录时触发，无 UAC 弹窗）'
+            }
+            $lbAutoNote.ToolTip = '任务计划程序中的 myDesktopClock 任务：以最高权限运行'
+        } elseif ($hasTask) {
+            $sAutoStart.IsEnabled = $false
+            $lbAutoNote.Text = '已启用管理员自启；修改请先以管理员模式重新启动'
+            $lbAutoNote.ToolTip = '已存在最高权限的任务计划 myDesktopClock；修改自启选项需管理员权限'
+            $sAutoStart.ToolTip = '管理员自启任务需在管理员模式下修改'
+            [System.Windows.Controls.ToolTipService]::SetShowOnDisabled($sAutoStart, $true)
+        } else {
+            $sAutoStart.IsEnabled = $true
+            $lbAutoNote.Text = '普通权限自启；开机即管理员需先以管理员模式重新启动'
+            $lbAutoNote.ToolTip = '当前为普通权限自启（HKCU Run）。要开机即管理员权限，请先点下方「以管理员模式重新启动」再保存'
+        }
+    }
+    Update-AutoStartUi
 
     New-Row $gOther 1 '24 小时制'
     $s24h = New-Object System.Windows.Controls.CheckBox
@@ -1530,19 +1694,61 @@ function global:Show-Settings {
     $btnAdmin.Add_Click({
         if ((Test-IsAdmin) -or (-not (Test-CanElevate))) { return }
         Save-Cfg
-        # 先关设置窗, 再请求提权启动新实例; UAC 被取消则保持当前实例继续运行
+        # 先关设置窗, 再请求提权启动新实例; 失败则保持当前实例继续运行
         try { $sw.Close() } catch { }
-        $ep = $null
+        $oldPid = $PID
+        $launched = $false
+        $canceled = $false
+        $errMsg = ''
+        # 新实例带 -SkipSingleInstance (旧实例尚未退出时不被单实例检查拦下) 和 -ReadyFile (初始化完成后写信号文件)
+        $sigFile = Join-Path ([System.IO.Path]::GetTempPath()) ('myDesktopClock_ready_' + $oldPid + '.txt')
+        try { Remove-Item -LiteralPath $sigFile -Force -ErrorAction SilentlyContinue } catch { }
+        $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                     '-File', ('"{0}"' -f $global:scriptPath), '-SkipSingleInstance', '-ReadyFile', ('"{0}"' -f $sigFile))
         try {
-            $ep = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-                '-File', ('"{0}"' -f $global:scriptPath)
-            )
-        } catch { Write-ClockError ('RunAs: ' + $_.Exception.Message) }
-        if ($ep) {
-            $win.Close()
+            $ep = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList $runArgs -ErrorAction Stop
+            if ($ep) { $launched = $true }
+        } catch {
+            $errMsg = $_.Exception.Message
+            Write-ClockError ('RunAs: ' + $errMsg)
+            if ($errMsg -match '取消|cancel') {
+                # 用户在 UAC 提示中选择了"否"
+                $canceled = $true
+            } else {
+                # 回退: Shell.Application 的 runas 谓词(与资源管理器右键"以管理员身份运行"同通道)
+                try {
+                    $shApp = New-Object -ComObject Shell.Application
+                    $shApp.ShellExecute('powershell.exe', ($runArgs -join ' '), $PSScriptRoot, 'runas', 0)
+                    $launched = $true
+                } catch {
+                    $errMsg = $_.Exception.Message
+                    if ($errMsg -match '取消|cancel') { $canceled = $true; $launched = $false }
+                    Write-ClockError ('RunAs shell: ' + $errMsg)
+                }
+            }
+        }
+        if ($launched) {
+            # 等待新实例写 ReadyFile(最多约 6 秒; 不依赖读取高权限进程命令行), 确认后再关闭当前实例
+            $alive = $false
+            for ($i = 0; $i -lt 24; $i++) {
+                Start-Sleep -Milliseconds 250
+                if (Test-Path -LiteralPath $sigFile) { $alive = $true; break }
+            }
+            try { Remove-Item -LiteralPath $sigFile -Force -ErrorAction SilentlyContinue } catch { }
+            if ($alive) {
+                # 先释放单实例互斥体, 让新实例立刻完成接管, 再关闭自己
+                try { if ($global:singleInstanceMutex) { $global:singleInstanceMutex.Dispose(); $global:singleInstanceMutex = $null } } catch { }
+                $win.Close()
+            } else {
+                [System.Windows.MessageBox]::Show('未能以管理员模式启动（授权被取消或系统拒绝）。时钟继续以当前权限运行。', '提示',
+                    'OK', 'Warning') | Out-Null
+            }
+        } elseif ($canceled) {
+            [System.Windows.MessageBox]::Show('已取消 UAC 授权，时钟继续以当前权限运行。', '提示',
+                'OK', 'Information') | Out-Null
         } else {
-            [System.Windows.MessageBox]::Show('未能以管理员模式启动（可能取消了 UAC 授权）。时钟继续以当前权限运行。', '提示',
+            [System.Windows.MessageBox]::Show(('未能以管理员模式启动：系统拒绝了提权请求（{0}）。' -f $errMsg) +
+                "`r`n可关闭此时钟后，手动右键 myDesktopClock.exe 选择「以管理员身份运行」。`r`n时钟继续以当前权限运行。", '提示',
                 'OK', 'Warning') | Out-Null
         }
     }.GetNewClosure())
@@ -1751,7 +1957,7 @@ function global:Show-Settings {
                 try {
                     $newProc = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ArgumentList @(
                         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-                        '-File', ('"{0}"' -f $global:scriptPath)
+                        '-File', ('"{0}"' -f $global:scriptPath), '-SkipSingleInstance'
                     )
                 } catch { Write-ClockError ('Restart: ' + $_.Exception.Message) }
                 if ($newProc) {
@@ -1828,11 +2034,16 @@ function global:Show-Settings {
             '每星期' { '1w' }
             default  { '12h' }
         }
-        # 开机自启
-        Set-AutoStart ([bool]$sAutoStart.IsChecked) | Out-Null
+        # 开机自启 (管理员模式: 任务计划最高权限自启; 普通权限: HKCU Run)
+        $autoOk = Set-AutoStart ([bool]$sAutoStart.IsChecked)
+        Update-AutoStartUi
 
         Apply-Clock
         Save-Cfg
+        if (-not $autoOk) {
+            [System.Windows.MessageBox]::Show('开机自启设置未能完全生效（管理员自启任务注册失败）。请查看程序目录 clock_error.log。', '提示',
+                'OK', 'Warning') | Out-Null
+        }
     }.GetNewClosure())
     [void]$spBtn.Children.Add($btnOk)
 
@@ -1975,6 +2186,30 @@ try {
 # ================= 字体列表 + 启动 =================
 $global:fontList = [System.Windows.Media.Fonts]::SystemFontFamilies |
     ForEach-Object { $_.Source } | Sort-Object
+
+# 启动自愈: 自启注册项跟随当前程序位置并清理重复项
+try { Repair-AutoStart } catch { }
+
+# 重启握手: 通知旧实例新实例已就绪(旧实例据此关闭自身); 并等待旧实例释放单实例互斥体
+if ($ReadyFile) {
+    try { [System.IO.File]::WriteAllText($ReadyFile, [string]$PID) } catch { }
+}
+if ($global:waitMutexAfterInit) {
+    $created2 = $false
+    for ($i = 0; $i -lt 80 -and -not $created2; $i++) {
+        Start-Sleep -Milliseconds 100
+        $m2 = $null
+        try {
+            $m2 = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created2)
+            if ($created2) { $global:singleInstanceMutex = $m2 }
+        } catch [System.UnauthorizedAccessException] { $created2 = $false } catch { break }
+        if (-not $created2 -and $m2) { try { $m2.Dispose() } catch { } }   # 每次失败尝试都必须释放句柄
+    }
+    if (-not $created2) {
+        Write-ClockError 'SingleInstance: 旧实例未释放互斥体, 新实例退出'
+        exit
+    }
+}
 
 Apply-Clock
 [void]$win.ShowDialog()
