@@ -8,6 +8,8 @@ Windows 桌面时钟小工具，**零依赖**——基于 Windows 自带的 Powe
 
 ![设置界面](docs/settings.png)
 
+> 完整的逐次迭代记录见 [UPDATES.md](UPDATES.md)，版本发布说明见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 特性
 
 - **时钟显示**：24/12 小时制、显隐秒数、窗口透明度、置顶/贴底模式（贴底时不遮挡其他窗口并开启鼠标穿透；关闭贴底后恢复 Z 序，可拖动时钟）
@@ -112,7 +114,7 @@ bg=transparent       ; 选中该皮肤时的底色，transparent 为全透明
 ## 项目结构
 
 ```
-desktop_clock/
+myDesktopClock/
 ├── Clock.ps1            # 主程序（单文件，含全部逻辑）
 ├── 启动时钟.bat          # 双击启动
 ├── gen_icon.ps1         # PNG → 多尺寸 ICO 生成脚本
@@ -138,7 +140,7 @@ A: 数字图片不等宽导致。把 0–9 做成等宽图即可。
 A: 写入系统时钟需管理员权限。右键 `启动时钟.bat` → 以管理员身份运行。
 
 **Q: 如何迁移到新电脑？**  
-A: 复制整个 `desktop_clock/` 目录，或在设置 → 备份中导出 JSON 后在新机器导入。
+A: 复制整个 `myDesktopClock/` 目录，或在设置 → 备份中导出 JSON 后在新机器导入。
 
 ## 已知限制
 

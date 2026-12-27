@@ -1,7 +1,7 @@
 # 更新日志 (Changelog)
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
-版本号采用语义化版本（SemVer）。
+版本号采用语义化版本（SemVer）。逐次迭代（含 1.0.0 之前的开发版本 v1–v3.11.1）的完整记录见 [UPDATES.md](UPDATES.md)。
 
 ## [Unreleased]
 
