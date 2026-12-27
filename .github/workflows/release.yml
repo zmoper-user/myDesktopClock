@@ -61,7 +61,7 @@ jobs:
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $env:ZIP --clobber
-            gh release edit $tag --title "myDesktopClock $tag" --notes-file release_notes.md
+            gh release edit $tag --title "myDesktopClock $tag" --notes-file release_notes.md --draft=false
           } else {
             gh release create $tag $env:ZIP --title "myDesktopClock $tag" --notes-file release_notes.md --verify-tag
           }
