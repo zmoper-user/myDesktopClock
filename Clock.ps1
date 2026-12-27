@@ -8,27 +8,62 @@
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName System.Windows.Forms
 
-# Win32: 贴底模式 + 鼠标穿透用
-Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
-    [DllImport("user32.dll")]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-    [DllImport("user32.dll")]
-    public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-'@
+function global:Write-ClockError([string]$msg) {
+    try {
+        $p = Join-Path $PSScriptRoot 'clock_error.log'
+        $lines = @()
+        if (Test-Path $p) { $lines = @(Get-Content -Path $p -Encoding UTF8 -ErrorAction SilentlyContinue) }
+        $lines += ('{0} | {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $msg)
+        if ($lines.Count -gt 30) { $lines = @($lines | Select-Object -Last 30) }
+        [System.IO.File]::WriteAllLines($p, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
+}
 
-# Win32: 时间校准用 (SetSystemTime 需要管理员权限)
-Add-Type -Namespace Win32 -Name Time -MemberDefinition @'
-    [StructLayout(LayoutKind.Sequential)]
-    public struct SYSTEMTIME {
-        public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+# Win32: 贴底/鼠标穿透/时间校准统一桥接
+# 不使用 Add-Type 默认 %TEMP% 临时 DLL(可能被杀软或清理工具抢删导致 "未能找到文件 xxx.dll"),
+# 改为编译到程序目录固定 DLL, 后续启动直接加载, 避免 Win32 类型偶发缺失
+$win32BridgeSrc = @'
+using System;
+using System.Runtime.InteropServices;
+namespace Win32 {
+    public static class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEMTIME {
+            public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+        }
+        [DllImport("user32.dll")]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("kernel32.dll")]
+        public static extern bool SetSystemTime(ref SYSTEMTIME st);
     }
-    [DllImport("kernel32.dll")]
-    public static extern bool SetSystemTime(ref SYSTEMTIME st);
+}
 '@
+$win32BridgeDll = Join-Path $PSScriptRoot 'myDesktopClock.win32.dll'
+if (-not ('Win32.Native' -as [type])) {
+    # 优先加载随程序预编译的 DLL
+    if (Test-Path $win32BridgeDll) {
+        try { Add-Type -Path $win32BridgeDll -ErrorAction Stop }
+        catch { Write-ClockError ('AddType load: ' + $_.Exception.Message) }
+    }
+    # 兜底: 用 CodeDom 编译到程序目录(不经 %TEMP%)并加载
+    if (-not ('Win32.Native' -as [type])) {
+        try {
+            $cp = New-Object System.CodeDom.Compiler.CompilerParameters
+            $cp.CompilerOptions = '/nologo /target:library'
+            $cp.OutputAssembly = $win32BridgeDll
+            $cp.GenerateExecutable = $false
+            [void]$cp.ReferencedAssemblies.Add('System.dll')
+            [void]$cp.ReferencedAssemblies.Add('System.Core.dll')
+            Add-Type -TypeDefinition $win32BridgeSrc -CompilerParameters $cp -ErrorAction Stop
+        } catch { Write-ClockError ('AddType compile: ' + $_.Exception.Message) }
+    }
+}
 
 # ================= 配置 =================
 $global:scriptPath = $PSCommandPath
@@ -183,12 +218,12 @@ function global:Sync-TimeFromNtp([string]$server) {
 
 # 把 UTC 时间写入系统时钟(需管理员权限)
 function global:Set-SystemClockUtc([DateTime]$utc) {
-    $st = New-Object Win32.Time+SYSTEMTIME
+    $st = New-Object 'Win32.Native+SYSTEMTIME'
     $st.wYear = $utc.Year;        $st.wMonth = $utc.Month
     $st.wDay = $utc.Day;          $st.wDayOfWeek = $utc.DayOfWeek
     $st.wHour = $utc.Hour;        $st.wMinute = $utc.Minute
     $st.wSecond = $utc.Second;    $st.wMilliseconds = $utc.Millisecond
-    return [Win32.Time]::SetSystemTime([ref]$st)
+    return [Win32.Native]::SetSystemTime([ref]$st)
 }
 
 # 执行一次同步: 查询 -> 校准 -> 记录(cfg + sync_log.txt)
@@ -311,6 +346,17 @@ if (-not $global:jsonHadMode -and $global:imageSkins.Contains([string]$global:cf
 
 # ================= 时钟窗口 =================
 $win = New-Object System.Windows.Window
+# 兜底: WPF 调度器未处理异常不让进程直接退出, 记入日志
+try {
+    $app = [System.Windows.Application]::Current
+    if ($app) {
+        $app.Add_DispatcherUnhandledException({
+            param($s, $e)
+            try { Write-ClockError ('Dispatcher: ' + $e.Exception.ToString()) } catch { }
+            $e.Handled = $true
+        })
+    }
+} catch { }
 $win.WindowStyle = 'None'
 $win.AllowsTransparency = $true
 $win.ShowInTaskbar = $false
@@ -498,6 +544,13 @@ function global:Get-WeekImgPath([string]$dir, [int]$idx) {
 function global:Update-DateImages {
     $info = $global:imageSkins[[string]$global:cfg.skin]
     if (-not $info) { return }
+    # 仅当日期/相关设置变化时重建元素, 避免每秒创建十余个 WPF 对象造成内存持续堆积
+    $sig = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}' -f `
+        (Get-Date).ToString('yyyy-MM-dd'), $global:cfg.showWeekday, $global:cfg.skin, `
+        $global:cfg.imgHeight, $global:cfg.dateImgScale, $global:cfg.weekImgScale, `
+        $global:cfg.weekGap, $global:cfg.imgSpacing, $global:cfg.dateUseSkin
+    if ($global:lastDateSig -eq $sig) { return }
+    $global:lastDateSig = $sig
     $dir = $info.dir
     $imgH = [double]$global:cfg.imgHeight * ([double]$global:cfg.dateImgScale / 100.0)
     $imgS = [double]$global:cfg.imgSpacing
@@ -643,8 +696,19 @@ function global:Apply-Clock {
     $c = $global:cfg
     Apply-Bg
     $win.Opacity = [double]$c.opacity
-    # 贴底模式优先级高于置顶
-    $win.Topmost = if ([bool]$c.behindMode) { $false } else { [bool]$c.topmost }
+    # 贴底模式优先级高于置顶; 关闭贴底时恢复 Z 序并解除鼠标穿透, 否则窗口仍沉在底层且无法拖动
+    $behind = [bool]$c.behindMode
+    if (-not $behind) {
+        try {
+            $helper = New-Object System.Windows.Interop.WindowInteropHelper -ArgumentList $win
+            $hwnd = $helper.Handle
+            if ($hwnd -ne [IntPtr]::Zero) {
+                [void][Win32.Native]::SetWindowPos($hwnd, [IntPtr]0, 0, 0, 0, 0, 0x13) # HWND_TOP
+            }
+        } catch { }
+    }
+    $win.Topmost = if ($behind) { $false } else { [bool]$c.topmost }
+    Set-MouseThrough $behind
 
     $isImg = Is-ImageSkin
     $useDateSkin = Use-DateSkin
@@ -752,6 +816,7 @@ function global:Test-PosValid([double]$x, [double]$y) {
 }
 
 $win.Add_Loaded({
+  try {
     $wa = [System.Windows.SystemParameters]::WorkArea
     $x = [double]$global:cfg.posX
     $y = [double]$global:cfg.posY
@@ -762,6 +827,7 @@ $win.Add_Loaded({
         $win.Left = $wa.Right - $win.ActualWidth - 40
         $win.Top = $wa.Bottom - $win.ActualHeight - 10
     }
+  } catch { Write-ClockError ('Loaded: ' + $_.Exception.Message) }
 })
 
 # --- 拖动 / 双击折叠 ---
@@ -814,31 +880,41 @@ function global:Push-Behind {
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(1)
 $timer.Add_Tick({
-    Update-ClockText
-    Push-Behind
+    try {
+        Update-ClockText
+        Push-Behind
+    } catch {
+        Write-ClockError ('Tick: ' + $_.Exception.Message)
+    }
 })
 $timer.Start()
 
-# 鼠标穿透: 时钟窗口不响应鼠标, 点击直接落到其下方的窗口/桌面
-# WS_EX_LAYERED(0x80000) | WS_EX_TRANSPARENT(0x20)
-function global:Enable-MouseThrough {
+# 鼠标穿透(与贴底模式联动): 贴底时点击落到下层, 关闭贴底时恢复可拖动
+# 只切换 WS_EX_TRANSPARENT(0x20), 保留 WS_EX_LAYERED(0x80000) 以维持透明度渲染
+function global:Set-MouseThrough([bool]$on) {
     try {
         $helper = New-Object System.Windows.Interop.WindowInteropHelper -ArgumentList $win
         $hwnd = $helper.Handle
         if ($hwnd -ne [IntPtr]::Zero) {
             $ex = [Win32.Native]::GetWindowLong($hwnd, -20)
-            [void][Win32.Native]::SetWindowLong($hwnd, -20, ($ex -bor 0x80020))
+            $new = if ($on) { $ex -bor 0x20 } else { $ex -band (-bnot 0x20) }
+            if ($new -ne $ex) {
+                [void][Win32.Native]::SetWindowLong($hwnd, -20, $new)
+                [void][Win32.Native]::SetWindowPos($hwnd, [IntPtr]0, 0, 0, 0, 0, 0x27) # NOMOVE|NOSIZE|NOZORDER|FRAMECHANGED
+            }
         }
-    } catch { }
+    } catch { Write-ClockError ('Set-MouseThrough: ' + $_.Exception.Message) }
 }
-$win.Add_SourceInitialized({ Enable-MouseThrough })
+$win.Add_SourceInitialized({ Set-MouseThrough ([bool]$global:cfg.behindMode) })
 
 # 时间校准调度: 每 60 秒检查一次是否到期(依据记录的上次同步时间与设置间隔)
 $syncTimer = New-Object System.Windows.Threading.DispatcherTimer
 $syncTimer.Interval = [TimeSpan]::FromMinutes(1)
-$syncTimer.Add_Tick({ Check-SyncDue })
+$syncTimer.Add_Tick({
+    try { Check-SyncDue } catch { Write-ClockError ('SyncTick: ' + $_.Exception.Message) }
+})
 $syncTimer.Start()
-Check-SyncDue   # 启动时立即检查一次, 根据记录继续同步任务
+try { Check-SyncDue } catch { Write-ClockError ('SyncStartup: ' + $_.Exception.Message) }   # 启动时立即检查一次, 根据记录继续同步任务
 
 $win.Add_Activated({ Push-Behind })
 
@@ -1448,15 +1524,21 @@ function global:Show-Settings {
                 Set-AutoStart ([bool]$global:cfg.autoStart) | Out-Null
                 [System.Windows.MessageBox]::Show('设置已导入, 程序即将自动重启以使全部设置生效。', '导入成功',
                     'OK', 'Information') | Out-Null
-                # 自动重启: 先关设置窗 -> 拉起新实例 -> 关闭时钟窗口退出当前进程
+                # 自动重启: 先关设置窗 -> 确认新实例拉起成功 -> 再关闭时钟窗口退出当前进程
                 try { $sw.Close() } catch { }
+                $newProc = $null
                 try {
-                    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+                    $newProc = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ArgumentList @(
                         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
                         '-File', ('"{0}"' -f $global:scriptPath)
                     )
-                } catch { }
-                $win.Close()
+                } catch { Write-ClockError ('Restart: ' + $_.Exception.Message) }
+                if ($newProc) {
+                    $win.Close()
+                } else {
+                    [System.Windows.MessageBox]::Show('自动重启失败, 请手动重新启动程序。', '提示',
+                        'OK', 'Warning') | Out-Null
+                }
             }
         } catch {
             [System.Windows.MessageBox]::Show(('导入失败: {0}' -f $_.Exception.Message), '错误',

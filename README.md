@@ -10,7 +10,7 @@ Windows 桌面时钟小工具，**零依赖**——基于 Windows 自带的 Powe
 
 ## 特性
 
-- **时钟显示**：24/12 小时制、显隐秒数、窗口透明度、置顶/贴底模式（不遮挡任何窗口）、鼠标穿透（点击直接落到下层窗口）
+- **时钟显示**：24/12 小时制、显隐秒数、窗口透明度、置顶/贴底模式（贴底时不遮挡其他窗口并开启鼠标穿透；关闭贴底后恢复 Z 序，可拖动时钟）
 - **图片皮肤**：用 PNG 数字图片渲染时间与日期，支持自制皮肤（LED 风、翻页钟风、像素风都行）
 - **纯色皮肤**：6 套预设配色（午夜蓝 / 极简白 / 赛博紫 / 森林绿 / 暖阳橙 / 樱粉）+ 自定义颜色
 - **时间 / 日期独立配置**：各自的字体、字号、颜色、显隐互不干扰；日期支持左/中/右对齐
@@ -36,14 +36,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\Cl
 
 ### 打包为 EXE
 
-仓库自带启动器源码 `launcher.cs`，用 Windows 自带的 C# 编译器即可打包：
+仓库自带 `build.ps1`，一键编译启动器与 Win32 桥接 DLL（仅用系统自带编译器）：
 
-```bat
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe ^
-  /out:myDesktopClock.exe /win32icon:clock_icon.ico launcher.cs
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-`myDesktopClock.exe` 是一个轻量启动器：互斥单实例、以隐藏窗口方式拉起同目录的 `Clock.ps1`，无控制台黑框。
+产出 `myDesktopClock.exe`（轻量启动器：互斥单实例、以隐藏窗口方式拉起同目录 `Clock.ps1`，无控制台黑框）与 `myDesktopClock.win32.dll`（贴底/鼠标穿透/系统时间校准的 Win32 桥接；预编译分发可避免部分安全软件删掉运行时在 `%TEMP%` 生成的临时 DLL）。若 DLL 缺失，`Clock.ps1` 会自动用 CodeDom 编译到程序目录兜底。便携版压缩包已包含这两个二进制文件。
 
 ### 时间校准的权限说明
 
@@ -130,7 +129,7 @@ desktop_clock/
 A: 系统执行策略可能限制脚本。bat 内已带 `-ExecutionPolicy Bypass`，若仍无效，检查是否被杀软拦截。
 
 **Q: 时钟点不动了？**  
-A: 这是「鼠标穿透」特性——点击直接落到下层窗口。所有控制入口在托盘图标（左键设置 / 右键菜单）。
+A: 开启了「贴底模式（不遮挡其他窗口）」，此时时钟同时启用鼠标穿透，点击直接落到下层窗口，控制入口在托盘图标（左键设置 / 右键菜单）。在「其他」页取消勾选贴底并应用，即可恢复拖动时钟（双击折叠、右键菜单也恢复）。
 
 **Q: 皮肤数字会横向轻微抖动？**  
 A: 数字图片不等宽导致。把 0–9 做成等宽图即可。
