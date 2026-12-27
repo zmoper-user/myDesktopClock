@@ -52,10 +52,16 @@ jobs:
           if (-not $text) { $text = "myDesktopClock $ver" }
           [System.IO.File]::WriteAllText((Join-Path $PWD 'release_notes.md'), $text, (New-Object System.Text.UTF8Encoding($false)))
 
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = '${{ github.ref_name }}'
-          gh release create $tag $env:ZIP --title "myDesktopClock $tag" --notes-file release_notes.md --verify-tag
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:ZIP --clobber
+            gh release edit $tag --title "myDesktopClock $tag" --notes-file release_notes.md
+          } else {
+            gh release create $tag $env:ZIP --title "myDesktopClock $tag" --notes-file release_notes.md --verify-tag
+          }
