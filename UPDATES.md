@@ -178,7 +178,7 @@
 - 提交 `69d51fb` 已推送 `origin/main`，便携包同步重建（含 `myDesktopClock.win32.dll`）
 - 发布 GitHub Release `v1.0.1`，随附便携包资源 `myDesktopClock_v1.0.1_portable.zip`；新增 `.github/workflows/release.yml`，此后推送 `v*` 标签即自动构建并发布
 
-### 未发布（Unreleased）· 12 小时制图片皮肤 AM/PM
+### 1.0.2 · 12 小时制图片皮肤 AM/PM
 
 - 图片皮肤 12 小时制补全 AM/PM 显示：皮肤目录新增可选素材 `am.png` / `pm.png`（复用现有 `<皮肤名>/` 目录；缺图时以皮肤数字主色文字 `AM` / `PM` 降级）
 - 设置 → 时间 → 皮肤新增「AM/PM（12 小时制）」四项：
@@ -188,3 +188,4 @@
   - 左右：下拉选择左侧 / 右侧
 - 窗口宽度估算计入 AM/PM（12 小时制 + 图片皮肤时按较宽的 am/pm 图预留宽度与距离），对齐基准沿用日期对齐设置
 - 演示皮肤「霓虹数字」补充 `am.png` / `pm.png`；`gen_demo_skin.ps1` 与 `skin/皮肤说明.txt` 同步更新
+- 提交 `40b8688` 已推送 `origin/main`；发布 GitHub Release `v1.0.2`，随附便携包资源 `myDesktopClock_v1.0.2_portable.zip`（由 CI 现场构建）
