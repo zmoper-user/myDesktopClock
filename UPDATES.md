@@ -189,3 +189,10 @@
 - 窗口宽度估算计入 AM/PM（12 小时制 + 图片皮肤时按较宽的 am/pm 图预留宽度与距离），对齐基准沿用日期对齐设置
 - 演示皮肤「霓虹数字」补充 `am.png` / `pm.png`；`gen_demo_skin.ps1` 与 `skin/皮肤说明.txt` 同步更新
 - 提交 `40b8688` 已推送 `origin/main`；发布 GitHub Release `v1.0.2`，随附便携包资源 `myDesktopClock_v1.0.2_portable.zip`（由 CI 现场构建）
+
+### 未发布（Unreleased）· 管理员模式
+
+- 设置 → 其他新增「管理员模式」行：「以管理员模式重新启动」按钮，`Start-Process -Verb RunAs` 触发 UAC 提权重启（先关设置窗 → 拉起提权实例 → 关旧实例；取消 UAC 时保留当前实例运行并提示）
+- 权限态展示：已是管理员 → 按钮置灰，提示「已是管理员模式，可直接写入系统时钟」；普通权限可提权 → 可用，提示「普通权限；点击重启并确认 UAC」；当前 Windows 用户不属于管理员组 → 自动灰度化不可点击，提示「当前用户无管理员权限」（悬停 tooltip 说明）
+- 可提权判定：`Test-CanElevate` 调用 Win32 桥接新增的 `CanElevate()`（`OpenProcessToken` + `GetTokenInformation(TokenElevationType)`：Full/Limited 可提权，Default 不可），不依赖 `whoami` 子进程
+- 时间校准页提示、同步失败文案补充引导；README（特性、设置页签、已知限制）、`CHANGELOG.md` Unreleased 同步

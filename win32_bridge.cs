@@ -29,5 +29,31 @@ namespace Win32
 
         [DllImport("kernel32.dll")]
         public static extern bool SetSystemTime(ref SYSTEMTIME st);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass, out int tokenInformation, int tokenInformationLength, out int returnLength);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        // 当前进程是否可提权: TokenElevationTypeFull(2)=已提权; Limited(3)=管理员组受限令牌, 可经 UAC 提权; Default(1)=普通用户
+        public static bool CanElevate()
+        {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out token)) return false;
+            try
+            {
+                int type, ret;
+                if (!GetTokenInformation(token, 18, out type, 4, out ret)) return false;
+                return type == 2 || type == 3;
+            }
+            finally { CloseHandle(token); }
+        }
     }
 }

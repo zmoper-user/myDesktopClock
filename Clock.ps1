@@ -183,6 +183,15 @@ function global:Test-IsAdmin {
     } catch { return $false }
 }
 
+# 当前用户账户能否通过 UAC 提权: 已提权或管理员组受限令牌(Limited)可提权; 普通用户无管理员权限则不可
+function global:Test-CanElevate {
+    try {
+        if (Test-IsAdmin) { return $true }
+        if ('Win32.Native' -as [type]) { return [bool][Win32.Native]::CanElevate() }
+    } catch { }
+    return $false
+}
+
 # NTP 查询: 返回 @{ ok; offsetMs; msg } (offsetMs = 本地时钟相对服务器的偏差, 本地快为正)
 function global:Sync-TimeFromNtp([string]$server) {
     $r = @{ ok = $false; offsetMs = 0.0; msg = '' }
@@ -235,7 +244,7 @@ function global:Invoke-TimeSync {
         if ([Math]::Abs([double]$r.offsetMs) -ge 500) {
             if (-not (Test-IsAdmin)) {
                 $r.ok = $false
-                $r.msg = '偏差 ' + $r.offsetMs + 'ms, 但需管理员权限才能校准'
+                $r.msg = '偏差 ' + $r.offsetMs + 'ms, 但需管理员权限才能校准(设置→其他→以管理员模式重新启动)'
             } elseif (-not (Set-SystemClockUtc ([DateTime]::UtcNow.AddSeconds($r.offsetMs / 1000.0)))) {
                 $r.ok = $false
                 $r.msg = '写入系统时间失败'
@@ -1436,7 +1445,7 @@ function global:Show-Settings {
     # ---------- 其他 ----------
     $gbOther = New-Object System.Windows.Controls.GroupBox
     $gbOther.Header = '其他'
-    $gOther = New-Grid2 7
+    $gOther = New-Grid2 8
 
     New-Row $gOther 0 '开机自启'
     $sAutoStart = New-Object System.Windows.Controls.CheckBox
@@ -1497,6 +1506,50 @@ function global:Show-Settings {
     $sGap.Width = 50; $sGap.HorizontalAlignment = 'Left'; $sGap.VerticalAlignment = 'Center'
     [System.Windows.Controls.Grid]::SetRow($sGap, 6); [System.Windows.Controls.Grid]::SetColumn($sGap, 1)
     [void]$gOther.Children.Add($sGap)
+
+    New-Row $gOther 7 '管理员模式'
+    $spAdmin = New-Object System.Windows.Controls.StackPanel
+    $spAdmin.Orientation = 'Horizontal'
+    $btnAdmin = New-Object System.Windows.Controls.Button
+    $btnAdmin.Content = '以管理员模式重新启动'
+    $btnAdmin.Padding = '8,2'; $btnAdmin.VerticalAlignment = 'Center'
+    $lbAdmin = New-Object System.Windows.Controls.TextBlock
+    $lbAdmin.VerticalAlignment = 'Center'; $lbAdmin.Margin = '10,0,0,0'
+    $lbAdmin.FontSize = 11; $lbAdmin.Foreground = [System.Windows.Media.Brushes]::Gray
+    if (Test-IsAdmin) {
+        $btnAdmin.IsEnabled = $false
+        $lbAdmin.Text = '已是管理员模式，可直接写入系统时钟'
+    } elseif (-not (Test-CanElevate)) {
+        $btnAdmin.IsEnabled = $false
+        $lbAdmin.Text = '当前用户无管理员权限'
+        $btnAdmin.ToolTip = '当前 Windows 用户不属于管理员组，无法以管理员模式启动；请换用管理员账户运行'
+        [System.Windows.Controls.ToolTipService]::SetShowOnDisabled($btnAdmin, $true)
+    } else {
+        $lbAdmin.Text = '普通权限；点击重启并确认 UAC'
+    }
+    $btnAdmin.Add_Click({
+        if ((Test-IsAdmin) -or (-not (Test-CanElevate))) { return }
+        Save-Cfg
+        # 先关设置窗, 再请求提权启动新实例; UAC 被取消则保持当前实例继续运行
+        try { $sw.Close() } catch { }
+        $ep = $null
+        try {
+            $ep = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                '-File', ('"{0}"' -f $global:scriptPath)
+            )
+        } catch { Write-ClockError ('RunAs: ' + $_.Exception.Message) }
+        if ($ep) {
+            $win.Close()
+        } else {
+            [System.Windows.MessageBox]::Show('未能以管理员模式启动（可能取消了 UAC 授权）。时钟继续以当前权限运行。', '提示',
+                'OK', 'Warning') | Out-Null
+        }
+    }.GetNewClosure())
+    [void]$spAdmin.Children.Add($btnAdmin)
+    [void]$spAdmin.Children.Add($lbAdmin)
+    [System.Windows.Controls.Grid]::SetRow($spAdmin, 7); [System.Windows.Controls.Grid]::SetColumn($spAdmin, 1)
+    [void]$gOther.Children.Add($spAdmin)
     $gbOther.Content = $gOther
 
     # ---------- 切换页: 时间/皮肤 (单选) / 日期 / 其他 ----------
@@ -1621,7 +1674,7 @@ function global:Show-Settings {
     [void]$spSync.Children.Add($lbSyncLog)
 
     $hintNtp = New-Object System.Windows.Controls.TextBlock
-    $hintNtp.Text = '校准写入系统时钟需要管理员权限运行; 非管理员时仅查询并记录偏差。程序启动后按上次同步记录与间隔自动继续。'
+    $hintNtp.Text = '校准写入系统时钟需要管理员权限；非管理员时仅查询并记录偏差，可在「其他」页点击「以管理员模式重新启动」获取权限。程序启动后按上次同步记录与间隔自动继续。'
     $hintNtp.FontSize = 11; $hintNtp.Foreground = [System.Windows.Media.Brushes]::Gray
     $hintNtp.TextWrapping = 'Wrap'; $hintNtp.Margin = '0,8,0,0'
     [void]$spSync.Children.Add($hintNtp)
