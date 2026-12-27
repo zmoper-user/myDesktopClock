@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build launcher exe and Win32 bridge
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = '${{ github.ref_name }}'.TrimStart('v')
+          $stage = 'pack/myDesktopClock'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          $files = 'myDesktopClock.exe', 'myDesktopClock.win32.dll', 'Clock.ps1',
+                   'clock_icon.png', 'clock_icon.ico', 'README.md', 'LICENSE',
+                   'CHANGELOG.md', 'UPDATES.md', 'CONTRIBUTING.md'
+          foreach ($f in $files) { Copy-Item -LiteralPath $f -Destination $stage }
+          Get-ChildItem -Filter '*.bat' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stage }
+          foreach ($d in 'skin', 'docs') { Copy-Item -LiteralPath $d -Destination (Join-Path $stage $d) -Recurse }
+          $zip = "myDesktopClock_v${ver}_portable.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Extract release notes from CHANGELOG
+        shell: pwsh
+        run: |
+          $ver = '${{ github.ref_name }}'.TrimStart('v')
+          $lines = Get-Content -Path CHANGELOG.md -Encoding utf8
+          $body = New-Object System.Collections.Generic.List[string]
+          $inside = $false
+          foreach ($line in $lines) {
+            if ($line -match '^##\s') {
+              if ($line -match "^##\s\[?$([regex]::Escape($ver))\]?(\s|$)") { $inside = $true; continue }
+              elseif ($inside) { break }
+            } elseif ($inside) { $body.Add($line) }
+          }
+          $text = ($body -join "`n").Trim()
+          if (-not $text) { $text = "myDesktopClock $ver" }
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'release_notes.md'), $text, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          gh release create $tag $env:ZIP --title "myDesktopClock $tag" --notes-file release_notes.md --verify-tag
