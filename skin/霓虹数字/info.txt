@@ -1,0 +1,4 @@
+﻿name=霓虹数字
+height=64
+spacing=6
+bg=transparent

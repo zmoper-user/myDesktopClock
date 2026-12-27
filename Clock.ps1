@@ -82,6 +82,7 @@ $global:defaultCfg = @{
     dateVis       = $true;  dateFont = 'Microsoft YaHei UI';  dateSize = 13; dateColor = '#A6ADC8'; dateAlign = 'left'
     showWeekday   = $true;  dateUseSkin = $true; dateImgScale = 60; weekImgScale = 75; weekGap = 8
     imgHeight     = 60;    imgSpacing = 4
+    ampmSize      = 50;    ampmGap    = 6;    ampmPos = 100;    ampmSide = 'right'
     opacity       = 0.95;   topmost  = $true;  use24h = $true; showSec = $true
     behindMode    = $false; gap      = 2
     posX          = -1;     posY     = -1
@@ -370,13 +371,40 @@ $dateBlock = New-Object System.Windows.Controls.TextBlock
 $timeHost = New-Object System.Windows.Controls.StackPanel
 $timeHost.Orientation = 'Horizontal'
 
+# 12 小时制 AM/PM 图片容器(放在时间图片左/右侧, 垂直位置由 ampmPos 在时间图高度范围内调整)
+function global:New-AmpmContainer {
+    # 注意: 不要用 $host 作变量名, 它是 PowerShell 内建的自动变量(只读)
+    $box = New-Object System.Windows.Controls.Grid
+    $box.VerticalAlignment = 'Top'
+    $box.Visibility = 'Collapsed'
+    $img = New-Object System.Windows.Controls.Image
+    try { [System.Windows.Media.RenderOptions]::SetBitmapScalingMode($img, 'HighQuality') } catch { }
+    $img.Stretch = 'Uniform'
+    $img.HorizontalAlignment = 'Left'
+    $img.Visibility = 'Collapsed'
+    $tb = New-Object System.Windows.Controls.TextBlock
+    $tb.FontWeight = 'Bold'
+    $tb.Visibility = 'Collapsed'
+    [void]$box.Children.Add($img)
+    [void]$box.Children.Add($tb)
+    return @{ Host = $box; Img = $img; Txt = $tb }
+}
+$ampmL = New-AmpmContainer
+$ampmR = New-AmpmContainer
+# 时间行: AM/PM(左) + 时间数字 + AM/PM(右), 同一行参与对齐
+$timeRow = New-Object System.Windows.Controls.StackPanel
+$timeRow.Orientation = 'Horizontal'
+[void]$timeRow.Children.Add($ampmL.Host)
+[void]$timeRow.Children.Add($timeHost)
+[void]$timeRow.Children.Add($ampmR.Host)
+
 # 日期图片皮肤用: 横排图片容器
 $dateHost = New-Object System.Windows.Controls.StackPanel
 $dateHost.Orientation = 'Horizontal'
 
 $stack = New-Object System.Windows.Controls.StackPanel
 $stack.Margin = '10,6,10,8'
-$stack.Children.Add($timeHost) | Out-Null
+$stack.Children.Add($timeRow) | Out-Null
 $stack.Children.Add($timeBlock) | Out-Null
 $stack.Children.Add($dateHost) | Out-Null
 $stack.Children.Add($dateBlock) | Out-Null
@@ -515,6 +543,63 @@ function global:Update-TimeImages {
         } else {
             $img.Visibility = 'Collapsed'
         }
+    }
+    Update-Ampm
+}
+
+# 12 小时制 AM/PM 图片: 时间使用图片皮肤且为 12 小时制时显示
+# 素材: 皮肤目录下 am.png / pm.png; 缺失时用皮肤主色文本 AM/PM 降级
+# 大小 = 时间图片高度 × ampmSize%; 位置 1%(贴时间图顶边)~100%(贴时间图底边), 始终不超出时间图上下边
+function global:Update-Ampm {
+    $on = (Is-ImageSkin) -and [bool]$global:cfg.timeVis -and (-not [bool]$global:cfg.use24h)
+    if (-not $on) {
+        $ampmL.Host.Visibility = 'Collapsed'
+        $ampmR.Host.Visibility = 'Collapsed'
+        return
+    }
+    $info = $global:imageSkins[[string]$global:cfg.skin]
+    if (-not $info) {
+        $ampmL.Host.Visibility = 'Collapsed'
+        $ampmR.Host.Visibility = 'Collapsed'
+        return
+    }
+    $dir = $info.dir
+    $imgH = [double]$global:cfg.imgHeight
+    $sizePct = [Math]::Min(100.0, [Math]::Max(1.0, [double]$global:cfg.ampmSize))
+    $ampmH = $imgH * ($sizePct / 100.0)
+    $posPct = [Math]::Min(100.0, [Math]::Max(1.0, [double]$global:cfg.ampmPos))
+    # 可移动行程 = 时间图高 - AM/PM 图高; 位置百分比线性映射到 [0, 行程] → 上不过顶、下不越底
+    $off = [Math]::Round(($imgH - $ampmH) * ($posPct - 1.0) / 99.0, 2)
+    $gap = [Math]::Round([Math]::Max(0.0, [double]$global:cfg.ampmGap), 2)
+    $isAm = ((Get-Date).Hour -lt 12)
+    $label = if ($isAm) { 'AM' } else { 'PM' }
+    $imgPath = Join-Path $dir $(if ($isAm) { 'am.png' } else { 'pm.png' })
+    $left = ([string]$global:cfg.ampmSide -eq 'left')
+    $active = if ($left) { $ampmL } else { $ampmR }
+    $idle   = if ($left) { $ampmR } else { $ampmL }
+    $idle.Host.Visibility = 'Collapsed'
+    $active.Host.Visibility = 'Visible'
+    if ($left) { $active.Host.Margin = "0,$off,$gap,0" } else { $active.Host.Margin = "$gap,$off,0,0" }
+    # 右侧时把最后一个数字的右间距改为 AM/PM 间距, 使"距离"即 AM/PM 与时间数字的实际水平距离
+    if (-not $left) {
+        $n = $timeHost.Children.Count
+        if ($n -gt 0) { $timeHost.Children[$n - 1].Margin = "0,0,$gap,0" }
+    }
+    $bmp = $null
+    if (Test-Path $imgPath) { $bmp = Get-Img $imgPath }
+    if ($bmp) {
+        $active.Img.Source = $bmp
+        $active.Img.Height = $ampmH
+        $active.Img.MaxWidth = $ampmH * ($bmp.PixelWidth / [double]$bmp.PixelHeight)
+        $active.Img.Visibility = 'Visible'
+        $active.Txt.Visibility = 'Collapsed'
+    } else {
+        # 无 am.png/pm.png: 用皮肤数字主色文本降级
+        $active.Img.Visibility = 'Collapsed'
+        $active.Txt.Text = $label
+        $active.Txt.FontSize = [Math]::Max(6.0, $ampmH * 0.85)
+        $active.Txt.Foreground = Get-Brush (Get-SkinInk $dir)
+        $active.Txt.Visibility = 'Visible'
     }
 }
 
@@ -713,7 +798,7 @@ function global:Apply-Clock {
     $isImg = Is-ImageSkin
     $useDateSkin = Use-DateSkin
     $timeBlock.Visibility = if ($c.timeVis -and -not $isImg) { 'Visible' } else { 'Collapsed' }
-    $timeHost.Visibility  = if ($c.timeVis -and $isImg)      { 'Visible' } else { 'Collapsed' }
+    $timeRow.Visibility   = if ($c.timeVis -and $isImg)      { 'Visible' } else { 'Collapsed' }
     $timeBlock.FontFamily = Get-Font ([string]$c.timeFont)
     $timeBlock.FontSize = [double]$c.timeSize
     $timeBlock.Foreground = Get-Brush ([string]$c.timeColor)
@@ -733,7 +818,7 @@ function global:Apply-Clock {
     }
     $dateBlock.HorizontalAlignment = $align
     $dateHost.HorizontalAlignment = $align
-    $timeHost.HorizontalAlignment = $align
+    $timeRow.HorizontalAlignment = $align
     $timeBlock.TextAlignment = switch ([string]$c.dateAlign) {
         'center' { 'Center' }
         'right'  { 'Right' }
@@ -770,6 +855,20 @@ function global:Apply-Clock {
             $imgS = [double]$c.imgSpacing
             $h += $imgH
             $w = $nDigits * ($imgH * $maxA) + $nColons * ($imgH * $colonA) + ($nDigits + $nColons) * $imgS + 20
+            # 12 小时制: 预留 AM/PM 宽度 + 与时间的距离(取 am/pm 图中较宽者; 无图按文本降级宽高比 1.5)
+            if (-not [bool]$c.use24h) {
+                $ampmH = $imgH * ([Math]::Min(100.0, [Math]::Max(1.0, [double]$c.ampmSize)) / 100.0)
+                $ampmA = 0.0
+                foreach ($n in 'am', 'pm') {
+                    $am = Get-Img (Join-Path $info.dir "$n.png")
+                    if ($am -and $am.PixelHeight -gt 0) {
+                        $a2 = $am.PixelWidth / $am.PixelHeight
+                        if ($a2 -gt $ampmA) { $ampmA = $a2 }
+                    }
+                }
+                if ($ampmA -le 0) { $ampmA = 1.5 }
+                $w += $ampmH * $ampmA + [Math]::Max(0.0, [double]$c.ampmGap)
+            }
         } else {
             $h += [double]$c.timeSize * 1.45
             $w = [double]$c.timeSize * 7
@@ -1067,8 +1166,77 @@ function global:Show-Settings {
     [void]$spImg.Children.Add($sImgS)
     [void]$spSkin.Children.Add($spImg)
 
+    # AM/PM (12 小时制) 设置: 大小 / 距离 / 位置 / 左右
+    $lbAmpmTitle = New-Object System.Windows.Controls.TextBlock
+    $lbAmpmTitle.Text = 'AM/PM (12 小时制, 时间使用图片皮肤时生效):'
+    $lbAmpmTitle.Margin = '0,10,0,2'
+    [void]$spSkin.Children.Add($lbAmpmTitle)
+
+    $gAmpm = New-Grid2 4
+
+    New-Row $gAmpm 0 '大小'
+    $spAmpmSize = New-Object System.Windows.Controls.StackPanel
+    $spAmpmSize.Orientation = 'Horizontal'
+    $sAmpmSize = New-Object System.Windows.Controls.Slider
+    $sAmpmSize.Minimum = 1; $sAmpmSize.Maximum = 100
+    $sAmpmSize.TickFrequency = 1; $sAmpmSize.IsSnapToTickEnabled = $true
+    $sAmpmSize.Value = [Math]::Min(100.0, [Math]::Max(1.0, [double]$global:cfg.ampmSize))
+    $sAmpmSize.Width = 180; $sAmpmSize.VerticalAlignment = 'Center'
+    $sAmpmSize.ToolTip = 'AM/PM 图片高度 = 时间图片高度 × 该百分比'
+    [void]$spAmpmSize.Children.Add($sAmpmSize)
+    $lbAmpmSizeVal = New-Object System.Windows.Controls.TextBlock
+    $lbAmpmSizeVal.Text = ('{0:N0}%' -f $sAmpmSize.Value)
+    $lbAmpmSizeVal.Margin = '8,0,0,0'; $lbAmpmSizeVal.VerticalAlignment = 'Center'
+    [void]$spAmpmSize.Children.Add($lbAmpmSizeVal)
+    $sAmpmSize.Add_ValueChanged({ $lbAmpmSizeVal.Text = ('{0:N0}%' -f [Math]::Round($sAmpmSize.Value)) }.GetNewClosure())
+    [System.Windows.Controls.Grid]::SetRow($spAmpmSize, 0); [System.Windows.Controls.Grid]::SetColumn($spAmpmSize, 1)
+    [void]$gAmpm.Children.Add($spAmpmSize)
+
+    New-Row $gAmpm 1 '距离'
+    $spAmpmGap = New-Object System.Windows.Controls.StackPanel
+    $spAmpmGap.Orientation = 'Horizontal'
+    $sAmpmGap = New-Object System.Windows.Controls.TextBox
+    $sAmpmGap.Text = [string]$global:cfg.ampmGap
+    $sAmpmGap.Width = 50; $sAmpmGap.VerticalAlignment = 'Center'
+    $sAmpmGap.ToolTip = 'AM/PM 与时间数字之间的水平距离(像素)'
+    [void]$spAmpmGap.Children.Add($sAmpmGap)
+    $lbAmpmGap = New-Object System.Windows.Controls.TextBlock
+    $lbAmpmGap.Text = 'px'; $lbAmpmGap.VerticalAlignment = 'Center'; $lbAmpmGap.Margin = '4,0,0,0'
+    [void]$spAmpmGap.Children.Add($lbAmpmGap)
+    [System.Windows.Controls.Grid]::SetRow($spAmpmGap, 1); [System.Windows.Controls.Grid]::SetColumn($spAmpmGap, 1)
+    [void]$gAmpm.Children.Add($spAmpmGap)
+
+    New-Row $gAmpm 2 '位置'
+    $spAmpmPos = New-Object System.Windows.Controls.StackPanel
+    $spAmpmPos.Orientation = 'Horizontal'
+    $sAmpmPos = New-Object System.Windows.Controls.Slider
+    $sAmpmPos.Minimum = 1; $sAmpmPos.Maximum = 100
+    $sAmpmPos.TickFrequency = 1; $sAmpmPos.IsSnapToTickEnabled = $true
+    $sAmpmPos.Value = [Math]::Min(100.0, [Math]::Max(1.0, [double]$global:cfg.ampmPos))
+    $sAmpmPos.Width = 180; $sAmpmPos.VerticalAlignment = 'Center'
+    $sAmpmPos.ToolTip = 'AM/PM 的垂直位置: 1% 贴时间图片上边, 100% 贴时间图片下边; AM/PM 始终不超出时间图片上下边'
+    [void]$spAmpmPos.Children.Add($sAmpmPos)
+    $lbAmpmPosVal = New-Object System.Windows.Controls.TextBlock
+    $lbAmpmPosVal.Text = ('{0:N0}%' -f $sAmpmPos.Value)
+    $lbAmpmPosVal.Margin = '8,0,0,0'; $lbAmpmPosVal.VerticalAlignment = 'Center'
+    [void]$spAmpmPos.Children.Add($lbAmpmPosVal)
+    $sAmpmPos.Add_ValueChanged({ $lbAmpmPosVal.Text = ('{0:N0}%' -f [Math]::Round($sAmpmPos.Value)) }.GetNewClosure())
+    [System.Windows.Controls.Grid]::SetRow($spAmpmPos, 2); [System.Windows.Controls.Grid]::SetColumn($spAmpmPos, 1)
+    [void]$gAmpm.Children.Add($spAmpmPos)
+
+    New-Row $gAmpm 3 '左右'
+    $sAmpmSide = New-Object System.Windows.Controls.ComboBox
+    foreach ($a in @('左侧', '右侧')) { [void]$sAmpmSide.Items.Add($a) }
+    $sAmpmSide.SelectedIndex = if ([string]$global:cfg.ampmSide -eq 'left') { 0 } else { 1 }
+    $sAmpmSide.Width = 90; $sAmpmSide.HorizontalAlignment = 'Left'; $sAmpmSide.VerticalAlignment = 'Center'
+    $sAmpmSide.ToolTip = 'AM/PM 显示在时间的左边还是右边'
+    [System.Windows.Controls.Grid]::SetRow($sAmpmSide, 3); [System.Windows.Controls.Grid]::SetColumn($sAmpmSide, 1)
+    [void]$gAmpm.Children.Add($sAmpmSide)
+
+    [void]$spSkin.Children.Add($gAmpm)
+
     $hint = New-Object System.Windows.Controls.TextBlock
-    $hint.Text = '图片皮肤: 在程序目录 skin/皮肤名/ 下放 0-9.png 和 s.png(冒号); 日期另需 h.png(年月日分隔) 与 w.png(星期); 高度/间距在此设置; info.txt 仅作选中皮肤时的默认值'
+    $hint.Text = '图片皮肤: 在程序目录 skin/皮肤名/ 下放 0-9.png 和 s.png(冒号); 12 小时制另需 am.png / pm.png; 日期另需 h.png(年月日分隔) 与 w.png(星期); 高度/间距在此设置; info.txt 仅作选中皮肤时的默认值'
     $hint.FontSize = 11
     $hint.Foreground = [System.Windows.Media.Brushes]::Gray
     $hint.Margin = '0,6,0,0'
@@ -1589,6 +1757,11 @@ function global:Show-Settings {
         $global:cfg.bgTransparent = [bool]$sBgTrans.IsChecked
         if ([double]::TryParse($sImgH.Text, [ref]$sz) -and $sz -ge 20 -and $sz -le 400) { $global:cfg.imgHeight = $sz }
         if ([double]::TryParse($sImgS.Text, [ref]$sz) -and $sz -ge 0 -and $sz -le 80) { $global:cfg.imgSpacing = $sz }
+        # AM/PM (12 小时制)
+        $global:cfg.ampmSize = [Math]::Round($sAmpmSize.Value)
+        if ([double]::TryParse($sAmpmGap.Text, [ref]$sz) -and $sz -ge 0 -and $sz -le 200) { $global:cfg.ampmGap = $sz }
+        $global:cfg.ampmPos = [Math]::Round($sAmpmPos.Value)
+        $global:cfg.ampmSide = if ([string]$sAmpmSide.SelectedItem -eq '左侧') { 'left' } else { 'right' }
         $sel = [string]$sSkin.SelectedItem
         if ($global:skins.ContainsKey($sel) -or $global:imageSkins.Contains($sel)) { $global:cfg.skin = $sel }
         else { $global:cfg.skin = '自定义' }
@@ -1642,6 +1815,10 @@ function global:Show-Settings {
         $sBgTrans.IsChecked = [bool]$global:cfg.bgTransparent
         $sImgH.Text = [string]$global:cfg.imgHeight
         $sImgS.Text = [string]$global:cfg.imgSpacing
+        $sAmpmSize.Value = [double]$global:cfg.ampmSize
+        $sAmpmGap.Text = [string]$global:cfg.ampmGap
+        $sAmpmPos.Value = [double]$global:cfg.ampmPos
+        $sAmpmSide.SelectedIndex = if ([string]$global:cfg.ampmSide -eq 'left') { 0 } else { 1 }
         $sSkin.SelectedItem = [string]$global:cfg.skin
         if ([string]$global:cfg.mode -eq 'skin') { $rbSkin.IsChecked = $true } else { $rbTime.IsChecked = $true }
         # 时间校准 / 开机自启
